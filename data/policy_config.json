@@ -1,0 +1,28 @@
+{
+  "_comment": "Return Buddy rule settings. This is the ONE place to change policy numbers and lists; data/policy.md is the readable text (keep its wording in sync).",
+  "currency": "Rs",
+  "return_window_days": 7,
+  "human_review_amount": 5000,
+  "non_returnable_categories": [
+    "innerwear",
+    "perishables",
+    "personal_care",
+    "gift_cards",
+    "customised"
+  ],
+  "blocked_conditions": [
+    "used",
+    "opened"
+  ],
+  "defect_reasons": [
+    "damaged",
+    "wrong_item"
+  ],
+  "min_llm_confidence": 0.6,
+  "damaged_non_returnable_decision": "SEND_TO_HUMAN",
+  "_damaged_non_returnable_help": "Open question: what to do when a non-returnable item (rule 3) arrives damaged or wrong. SEND_TO_HUMAN or REJECT.",
+  "size_or_changed_mind_decision": "APPROVE",
+  "_size_or_changed_mind_help": "Open question: what to do with size/fit or change-of-mind returns inside the window (rule 10). APPROVE or SEND_TO_HUMAN.",
+  "request_date": "2026-12-10",
+  "_request_date_help": "Date treated as 'today' so the sample orders and tests always give the same result. Set to null to use the real current date."
+}

@@ -1,0 +1,11 @@
+# Secrets: never upload your real keys
+.env
+
+# Python cache files
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Virtual environment
+.venv/
+venv/
