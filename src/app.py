@@ -15,7 +15,8 @@
 #     script again from the top. That is normal.
 #
 # WHAT THIS PAGE HAS (customer-facing, production style):
-#   Form   : order ID, reason dropdown, note box, "Check return" button
+#   Form   : order ID, reason dropdown, note box, optional damage photo
+#            (only for Damaged / Wrong item), "Check return" button
 #   Result : coloured box (APPROVED / SENT FOR REVIEW), the reason in
 #            plain words, and the ticket number
 #   Internal details (rules, model, tools) are NOT shown to the customer.
@@ -163,8 +164,29 @@ reason = st.selectbox(
 # Bigger text box for extra details (optional).
 note = st.text_area("Tell us more (optional)", placeholder="e.g. The screen arrived cracked")
 
-# The button works only when order ID and reason are filled in.
-ready = order_id.strip() != "" and reason is not None
+# ---------------- Damage photo (optional) ----------------
+# Shown only for "Damaged" and "Wrong item", the two reasons a photo can prove.
+# The photo is optional: without it the agent works exactly as before.
+MAX_PHOTO_MB = 5            # bigger photos are slow for a 4B model on a CPU
+photo = None                # the uploaded file, or None
+photo_too_big = False
+
+if reason == "Damaged" or reason == "Wrong item":
+    photo = st.file_uploader(
+        "Photo of the problem (optional, helps us approve faster)",
+        type=["jpg", "jpeg", "png"],
+    )
+    if photo is not None:
+        # photo.size is in bytes. 1 MB = 1024 x 1024 bytes.
+        if photo.size > MAX_PHOTO_MB * 1024 * 1024:
+            photo_too_big = True
+            st.caption("Please upload a photo smaller than " + str(MAX_PHOTO_MB) + " MB.")
+        else:
+            st.image(photo, width=220)   # small preview so the customer sees what they sent
+
+# The button works only when order ID and reason are filled in
+# (and the photo, if any, is not too big).
+ready = order_id.strip() != "" and reason is not None and not photo_too_big
 if not ready:
     st.caption("Please fill in order ID and reason.")
 
@@ -177,9 +199,17 @@ if st.button("Check return", type="primary", disabled=not ready):
 
     # Show a loading spinner while the agent works.
     with st.spinner("Checking your order and our policy..."):
+        # Read the photo (if any) as bytes, plus its type, e.g. "image/png".
+        photo_bytes = None
+        photo_mime = "image/jpeg"
+        if photo is not None:
+            photo_bytes = photo.getvalue()
+            photo_mime = photo.type
+
         # This one line runs the whole LangGraph agent from graph.py.
         result = run_return_request(order_id, reason, note,
-                                    session_id=st.session_state["session_id"])
+                                    session_id=st.session_state["session_id"],
+                                    photo_bytes=photo_bytes, photo_mime=photo_mime)
 
     decision = result["decision"]                       # "approved" or "escalated"
     recommendation = result["policy"]["recommendation"]  # APPROVE / REJECT / SEND_TO_HUMAN / NOT_FOUND

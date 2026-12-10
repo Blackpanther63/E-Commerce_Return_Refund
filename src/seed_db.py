@@ -116,6 +116,8 @@ def seed_database(db_path=DB_PATH):
     #   decision       -> "approved" or "escalated" (the graph route)
     #   recommendation -> what the rules said: APPROVE / REJECT /
     #                     SEND_TO_HUMAN / NOT_FOUND (helps the human)
+    #   photo_check    -> result of the damage photo check: none (no photo),
+    #                     matches, mismatch, unclear, unchecked, not_needed
     cursor.execute("""
         CREATE TABLE tickets (
             ticket_id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -126,6 +128,7 @@ def seed_database(db_path=DB_PATH):
             reason_type    TEXT,
             reason         TEXT,
             session_id     TEXT,
+            photo_check    TEXT DEFAULT 'none',
             created_at     TEXT DEFAULT CURRENT_TIMESTAMP
         )
     """)

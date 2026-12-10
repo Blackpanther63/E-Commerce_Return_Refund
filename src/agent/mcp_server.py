@@ -6,7 +6,8 @@
 #   exactly two tools:
 #
 #     verify_return_policy -> runs the 10 fixed policy rules (rules.py)
-#                             on one order and says "eligible" or not
+#                             on one order and says "eligible" or not,
+#                             plus extra rule 11 for the damage photo
 #     log_ticket_decision  -> saves the final decision as a ticket in
 #                             the SQLite database and updates the order
 #
@@ -63,7 +64,8 @@ ALLOWED_DECISIONS = ["approved", "escalated"]
 # TOOL 1: verify_return_policy
 # ============================================================
 @mcp.tool
-def verify_return_policy(order_json: str, reason_type: str, request_date: str) -> dict:
+def verify_return_policy(order_json: str, reason_type: str, request_date: str,
+                         photo_check: str = "none") -> dict:
     """
     Check one order against the return policy (10 fixed rules).
 
@@ -72,6 +74,8 @@ def verify_return_policy(order_json: str, reason_type: str, request_date: str) -
                       tool), or "null" if the order was not found
         reason_type:  one of damaged, wrong_item, size_fit, changed_mind, other
         request_date: the date treated as today, e.g. "2026-12-10"
+        photo_check:  result of the damage photo check (graph.py, check_photo):
+                      none, not_needed, unchecked, matches, mismatch or unclear
 
     Returns a dictionary, for example:
         {"eligible": true, "recommendation": "APPROVE", "rule_id": 9,
@@ -93,6 +97,24 @@ def verify_return_policy(order_json: str, reason_type: str, request_date: str) -
 
     # This is where the real decision is made. No AI involved.
     result = rules.check_rules(order, reason_type, policy, today)
+
+    # ---------------- Extra rule 11: the damage photo ----------------
+    # The photo can only make the agent MORE careful, never less:
+    #   - It is checked only when the rules already said APPROVE for a
+    #     damaged / wrong item claim.
+    #   - If the image model says the photo does NOT show the problem
+    #     ("mismatch") or cannot tell ("unclear"), a person checks it.
+    #   - No photo, or a photo we could not check, changes nothing.
+    is_defect = reason_type in policy["defect_reasons"]
+    if result["decision"] == rules.APPROVE and is_defect:
+        if photo_check == "mismatch" or photo_check == "unclear":
+            result["checks"].append((11, "Damage photo", False, "Photo check says " + photo_check))
+            result["decision"] = rules.HUMAN
+            result["rule_id"] = 11
+            result["reason"] = ("Your photo does not clearly show the problem, "
+                                "so a support agent will check it.")
+        elif photo_check == "matches":
+            result["checks"].append((11, "Damage photo", True, "Photo shows the problem"))
 
     # Make the checks easy to read in Langfuse: a list of small dictionaries
     # instead of a list of tuples.
@@ -126,6 +148,7 @@ def log_ticket_decision(
     reason_type: str,
     reason: str,
     session_id: str,
+    photo_check: str = "none",
 ) -> dict:
     """
     Save the agent's final decision as a ticket in the database.
@@ -138,6 +161,7 @@ def log_ticket_decision(
         reason_type:    e.g. "damaged"
         reason:         the reason text shown to the customer
         session_id:     the Langfuse session, so a ticket can be matched to its trace
+        photo_check:    result of the damage photo check (saved for the human)
 
     It does two things in the database:
         1. INSERT a new row into the "tickets" table
@@ -164,8 +188,8 @@ def log_ticket_decision(
     # The ? marks are filled in safely by SQLite (no SQL injection).
     cursor.execute(
         "INSERT INTO tickets (order_id, decision, recommendation, rule_id, "
-        "reason_type, reason, session_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (order_id, decision, recommendation, rule_id, reason_type, reason, session_id),
+        "reason_type, reason, session_id, photo_check) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (order_id, decision, recommendation, rule_id, reason_type, reason, session_id, photo_check),
     )
     ticket_id = cursor.lastrowid   # the number SQLite gave the new ticket
 

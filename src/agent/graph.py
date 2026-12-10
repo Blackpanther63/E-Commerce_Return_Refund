@@ -11,6 +11,9 @@
 #            v                                        |
 #        classify_reason  (LLM, or keyword rules)     |
 #            |                                        |
+#            v                                        |
+#        check_photo  (gemma3:4b looks at the photo,  |
+#            |         only if one was uploaded)      |
 #            v                                        v
 #        verify_policy  (our FastMCP: verify_return_policy)
 #            |
@@ -29,7 +32,7 @@
 #
 # SAFETY LIMIT:
 #   recursion_limit=6 -> LangGraph stops the run if it ever takes more
-#   than 6 steps. A normal run takes 4 steps, so this only stops bugs
+#   than 6 steps. A normal run takes 5 steps, so this only stops bugs
 #   like an endless loop.
 #
 # WHY "async"?
@@ -44,6 +47,7 @@
 
 import ast        # to safely turn the SQLite server's text answer into Python data
 import asyncio    # to run async code from normal code
+import base64     # to turn photo bytes into text we can send to the image model
 import json       # tools return JSON text
 import sys        # sys.executable = the path of the Python that runs this app
 import time       # to measure how long things take
@@ -79,6 +83,9 @@ class ReturnState(TypedDict, total=False):
     confidence: float      # how sure we are about reason_type (0 to 1)
     mode: str              # "llm" or "rules": who understood the note
     prompt_source: str     # which prompt version was used, e.g. "local v2"
+    photo_uploaded: bool   # True if the customer uploaded a damage photo
+    photo_check: str       # none / not_needed / unchecked / matches / mismatch / unclear
+    photo_seen: str        # one sentence from the image model, e.g. "A cracked phone screen"
     policy: dict           # answer of verify_return_policy
     decision: str          # final route: "approved" or "escalated"
     ticket: dict           # answer of log_ticket_decision
@@ -352,6 +359,7 @@ async def classify_reason(state, config):
                 "note": note,
                 "allowed": ", ".join(rules.REASON_TYPES),
             })
+            settings.free_ollama_memory(settings.OLLAMA_MODEL)   # unload gemma3 if it is still loaded
             settings.log("classify_reason: asking " + settings.describe_llm() + " ...")
             start = time.time()
             # config=config passes the Langfuse callbacks, so this LLM call
@@ -369,7 +377,8 @@ async def classify_reason(state, config):
                 why = why + " is below " + str(min_confidence)
         except Exception as error:
             # 4. Any problem -> keyword answer.
-            line = "classify_reason: LLM failed (" + error.__class__.__name__ + "), using keyword rules"
+            # error_text shows the real reason, e.g. "ResponseError: model requires more memory"
+            line = "classify_reason: LLM failed (" + settings.error_text(error) + "), using keyword rules"
             settings.log(line)
             trail = trail + [line]
             reason_type, confidence, why = rules.classify_reason_rules(dropdown, note)
@@ -385,6 +394,130 @@ async def classify_reason(state, config):
     }
 
 
+# The image model, also created once and reused.
+_vision_llm = None
+_vision_ready = False
+
+
+def get_vision_llm_once():
+    """Create the image model the first time, then keep returning the same one."""
+    global _vision_llm, _vision_ready
+    if not _vision_ready:
+        _vision_llm = settings.get_vision_llm()   # None if photos cannot be checked
+        _vision_ready = True
+    return _vision_llm
+
+
+def parse_photo_answer(raw):
+    """
+    Read the image model's answer and return (shows_problem, confidence, what_i_see).
+
+    We ask for:
+        {"shows_problem": true, "confidence": 0.8, "what_i_see": "A cracked screen"}
+
+    Raises ValueError if the answer cannot be used. check_photo catches
+    it and marks the photo as "unchecked".
+    """
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start == -1 or end == -1 or end < start:
+        raise ValueError("no JSON in image model reply")
+    answer = json.loads(raw[start:end + 1])
+
+    shows_problem = answer.get("shows_problem")
+    # Some models answer "true"/"false" as text. Turn that into True/False.
+    if isinstance(shows_problem, str):
+        shows_problem = shows_problem.strip().lower() == "true"
+    if not isinstance(shows_problem, bool):
+        raise ValueError("shows_problem missing")
+
+    confidence = float(answer.get("confidence", 0))
+    if confidence < 0:
+        confidence = 0.0
+    if confidence > 1:
+        confidence = 1.0
+    what_i_see = str(answer.get("what_i_see", ""))[:200]   # keep it short
+    return shows_problem, confidence, what_i_see
+
+
+async def check_photo(state, config):
+    """
+    STEP 2b: look at the damage photo (if the customer uploaded one).
+
+    Result saved in state["photo_check"]:
+        none       -> no photo uploaded (normal, same as before)
+        not_needed -> photo uploaded, but the reason is not damage / wrong item
+        unchecked  -> image model off or it failed (photo is ignored)
+        matches    -> the photo shows the problem
+        mismatch   -> the photo does NOT show the problem  -> human
+        unclear    -> the model is not sure                -> human
+
+    The photo can only send a case to a human. It can never turn a
+    "no" into a "yes": that is decided by rule 11 inside the
+    verify_return_policy tool (mcp_server.py), after the normal rules.
+    """
+    reason_type = state.get("reason_type", "other")
+
+    # The photo itself is NOT in the state (it would be copied into every
+    # step of the Langfuse trace and make it huge). It travels in the run
+    # config instead, like the tools. See run_graph().
+    photo = config["configurable"].get("photo")
+
+    if photo is None:
+        return {"photo_check": "none", "photo_seen": ""}
+
+    if reason_type != "damaged" and reason_type != "wrong_item":
+        line = "check_photo: photo uploaded, but reason is '" + reason_type + "', not checked"
+        return {"photo_check": "not_needed", "photo_seen": "", "trail": add_to_trail(state, line)}
+
+    vision = None
+    if state.get("use_llm", True):
+        vision = get_vision_llm_once()
+    if vision is None:
+        line = "check_photo: no image model (rules mode), photo not checked"
+        return {"photo_check": "unchecked", "photo_seen": "", "trail": add_to_trail(state, line)}
+
+    try:
+        template, prompt_source = prompts.get_prompt(prompts.PHOTO_PROMPT_NAME)
+        prompt_text = prompts.fill_prompt(template, {
+            "item": state["order"]["item"],
+            "claim": reason_type,
+            "note": state.get("reason_note", ""),
+        })
+        # A message with TWO parts: the text question and the photo.
+        # The photo is sent as a "data URL": data:image/jpeg;base64,<the photo as text>
+        message = {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt_text},
+                {"type": "image_url",
+                 "image_url": "data:" + photo["mime"] + ";base64," + photo["base64"]},
+            ],
+        }
+        settings.free_ollama_memory(settings.VISION_MODEL)   # unload qwen3 so gemma3 has the RAM
+        settings.log("check_photo: asking " + settings.VISION_MODEL + " ...")
+        start = time.time()
+        reply = await vision.ainvoke([message], config=config)
+        shows_problem, confidence, what_i_see = parse_photo_answer(message_text(reply))
+        seconds = "{:.1f}".format(time.time() - start)
+    except Exception as error:
+        line = "check_photo: image model failed (" + settings.error_text(error) + "), photo not checked"
+        return {"photo_check": "unchecked", "photo_seen": "", "trail": add_to_trail(state, line)}
+
+    # Decide the photo result. Same confidence limit as the note classifier.
+    min_confidence = settings.load_policy()["min_llm_confidence"]
+    if confidence < min_confidence:
+        photo_check = "unclear"
+    elif shows_problem:
+        photo_check = "matches"
+    else:
+        photo_check = "mismatch"
+
+    line = ("check_photo: " + photo_check + " (confidence " + "{:.2f}".format(confidence)
+            + ", " + seconds + " s, " + prompt_source + "): " + what_i_see)
+    return {"photo_check": photo_check, "photo_seen": what_i_see, "trail": add_to_trail(state, line)}
+
+
 async def verify_policy(state, config):
     """
     STEP 3: the deterministic eligibility check, done by the
@@ -397,6 +530,7 @@ async def verify_policy(state, config):
         "order_json": json.dumps(state.get("order")),   # dict -> JSON text ("null" if None)
         "reason_type": reason_type,
         "request_date": state["request_date"],
+        "photo_check": state.get("photo_check", "none"),
     })
     policy_result = json.loads(answer)
 
@@ -423,6 +557,7 @@ async def save_ticket(state, config, decision):
         "reason_type": state.get("reason_type", "other"),
         "reason": policy_result["reason"],
         "session_id": state.get("session_id", ""),
+        "photo_check": state.get("photo_check", "none"),
     })
     return json.loads(answer)
 
@@ -503,6 +638,7 @@ def build_graph():
 
     graph.add_node("fetch_order", fetch_order)
     graph.add_node("classify_reason", classify_reason)
+    graph.add_node("check_photo", check_photo)
     graph.add_node("verify_policy", verify_policy)
     graph.add_node("auto_approve", auto_approve)
     graph.add_node("human_escalate", human_escalate)
@@ -514,7 +650,8 @@ def build_graph():
         route_after_fetch,
         {"classify": "classify_reason", "verify": "verify_policy"},
     )
-    graph.add_edge("classify_reason", "verify_policy")
+    graph.add_edge("classify_reason", "check_photo")
+    graph.add_edge("check_photo", "verify_policy")
     graph.add_conditional_edges(
         "verify_policy",
         route_after_policy,
@@ -529,7 +666,8 @@ def build_graph():
 # Build once when this file is imported, reuse for every request.
 GRAPH = build_graph()
 
-# Assignment rule: stop any run that takes more than 6 steps.
+# Assignment rule: stop any run that takes more than 6 steps
+# (a normal run takes 5: fetch, classify, photo, verify, exit).
 RECURSION_LIMIT = 6
 
 
@@ -550,9 +688,10 @@ async def load_tools(sqlite_session, policy_session):
     return tools
 
 
-async def run_graph(state, callbacks):
+async def run_graph(state, callbacks, photo=None):
     """
     Start both MCP servers, load the tools, and run the graph once.
+    photo -> None, or {"base64": "...", "mime": "image/jpeg"} (used by check_photo)
     The servers are stopped automatically at the end of "async with".
     """
     client = MultiServerMCPClient(MCP_SERVERS)
@@ -560,14 +699,44 @@ async def run_graph(state, callbacks):
         tools = await load_tools(sqlite_session, policy_session)
         run_config = {
             "recursion_limit": RECURSION_LIMIT,
-            "configurable": {"tools": tools},
+            "configurable": {"tools": tools, "photo": photo},
             "callbacks": callbacks,
             "run_name": "return-agent-graph",
         }
         return await GRAPH.ainvoke(state, config=run_config)
 
 
-async def arun_return_request(order_id, reason, reason_note="", session_id=None, use_llm=True):
+# Biggest side of the photo we send to the image model, in pixels.
+# gemma3 shrinks every image to 896 x 896 inside anyway, so a 4000-pixel
+# phone photo only makes the request bigger and slower.
+MAX_PHOTO_SIDE = 896
+
+
+def shrink_photo(photo_bytes, photo_mime):
+    """
+    Make the photo smaller before sending it to the image model.
+
+    Returns (new_bytes, new_mime). Example:
+        a 4 MB, 4000 x 3000 phone photo -> about 100 KB, 896 x 672, JPEG
+
+    Uses Pillow (installed together with Streamlit). If the bytes are not
+    a real image, or anything goes wrong, we return the photo unchanged.
+    """
+    try:
+        from io import BytesIO          # lets Pillow read/write bytes like a file
+        from PIL import Image
+        image = Image.open(BytesIO(photo_bytes))
+        image = image.convert("RGB")    # PNG with transparency -> normal colours (JPEG needs RGB)
+        image.thumbnail((MAX_PHOTO_SIDE, MAX_PHOTO_SIDE))   # shrink, keeping the shape
+        output = BytesIO()
+        image.save(output, format="JPEG", quality=85)
+        return output.getvalue(), "image/jpeg"
+    except Exception:
+        return photo_bytes, photo_mime
+
+
+async def arun_return_request(order_id, reason, reason_note="", session_id=None, use_llm=True,
+                              photo_bytes=None, photo_mime="image/jpeg"):
     """
     Async version of run_return_request (eval/run_eval.py uses this one).
     See run_return_request below for the inputs and outputs.
@@ -577,6 +746,15 @@ async def arun_return_request(order_id, reason, reason_note="", session_id=None,
     if reason_note is None:
         reason_note = ""
 
+    # Photo bytes -> base64 text (the image model needs text, not raw bytes).
+    photo = None
+    if photo_bytes:
+        photo_bytes, photo_mime = shrink_photo(photo_bytes, photo_mime)
+        photo = {
+            "base64": base64.b64encode(photo_bytes).decode("ascii"),
+            "mime": photo_mime,
+        }
+
     state = {
         "order_id": order_id,
         "reason": reason,
@@ -584,6 +762,7 @@ async def arun_return_request(order_id, reason, reason_note="", session_id=None,
         "request_date": settings.request_date(),
         "use_llm": use_llm,
         "session_id": session_id,
+        "photo_uploaded": photo is not None,
         "trail": [],
     }
 
@@ -594,7 +773,7 @@ async def arun_return_request(order_id, reason, reason_note="", session_id=None,
     langfuse = settings.get_langfuse()
     if langfuse is None:
         # Tracing is off: just run the graph.
-        result = await run_graph(state, [])
+        result = await run_graph(state, [], photo)
     else:
         # Tracing is on. We open one "observation" (the trace root), and
         # propagate_attributes puts session_id and tags on every step inside.
@@ -602,14 +781,15 @@ async def arun_return_request(order_id, reason, reason_note="", session_id=None,
         with langfuse.start_as_current_observation(
             name="return-request",
             as_type="agent",
-            input={"order_id": order_id, "reason": reason, "note": reason_note},
+            input={"order_id": order_id, "reason": reason, "note": reason_note,
+                   "photo_uploaded": photo is not None},
         ) as root:
             with propagate_attributes(
                 session_id=session_id,
                 tags=["return-agent"],
                 metadata={"model": settings.describe_llm()},
             ):
-                result = await run_graph(state, [settings.get_callback_handler()])
+                result = await run_graph(state, [settings.get_callback_handler()], photo)
                 # Now we know the outcome, so add the tag "approved" or "escalated".
                 with propagate_attributes(tags=[result["decision"]]):
                     pass
@@ -618,6 +798,7 @@ async def arun_return_request(order_id, reason, reason_note="", session_id=None,
                 "recommendation": result["policy"]["recommendation"],
                 "rule_id": result["policy"]["rule_id"],
                 "ticket_id": result["ticket"]["ticket_id"],
+                "photo_check": result.get("photo_check", "none"),
                 "customer_message": result["customer_message"],
             })
         langfuse.flush()   # send the trace now, do not wait
@@ -629,7 +810,8 @@ async def arun_return_request(order_id, reason, reason_note="", session_id=None,
     return result
 
 
-def run_return_request(order_id, reason, reason_note="", session_id=None, use_llm=True):
+def run_return_request(order_id, reason, reason_note="", session_id=None, use_llm=True,
+                       photo_bytes=None, photo_mime="image/jpeg"):
     """
     Run the whole agent for ONE return request. Normal (not async) function.
 
@@ -646,5 +828,8 @@ def run_return_request(order_id, reason, reason_note="", session_id=None, use_ll
         reason_note -> free text (optional)
         session_id  -> Langfuse session (the app uses one per browser tab)
         use_llm     -> False = never call the AI (tests)
+        photo_bytes -> the uploaded damage photo as bytes, or None
+        photo_mime  -> photo type, e.g. "image/jpeg" or "image/png"
     """
-    return asyncio.run(arun_return_request(order_id, reason, reason_note, session_id, use_llm))
+    return asyncio.run(arun_return_request(order_id, reason, reason_note, session_id, use_llm,
+                                           photo_bytes, photo_mime))
