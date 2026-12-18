@@ -39,6 +39,14 @@ with fixed rules, and then **either auto-approves the refund or
 escalates to a human**. It never refuses a customer on its own: every
 non-approval goes to a person, with the rules' recommendation attached.
 
+## Demo videos
+
+### 1. Return Buddy demo
+▶️ [Watch the Return Buddy demo](return_buddy_demo_small.mp4)
+
+### 2. Explainer: how the project works
+▶️ [Watch the explainer video](explaination_small.mp4)
+
 ## How it works
 
 ```
