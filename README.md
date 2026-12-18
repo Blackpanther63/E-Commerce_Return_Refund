@@ -42,6 +42,14 @@ non-approval goes to a person, with the rules' recommendation attached.
 ## Demo videos
 
 ### 1. Return Buddy demo
+
+https://github.com/user-attachments/assets/36ffcec7-fa27-4aea-91e4-f1dc8923d77f
+
+### 2. Explainer: how the project works
+
+https://github.com/user-attachments/assets/7f8b841f-7504-40a2-b8eb-1e834be43bcf
+
+### 1. Return Buddy demo
 ▶️ [Watch the Return Buddy demo](return_buddy_demo_small.mp4)
 
 ### 2. Explainer: how the project works
