@@ -49,12 +49,6 @@ https://github.com/user-attachments/assets/36ffcec7-fa27-4aea-91e4-f1dc8923d77f
 
 https://github.com/user-attachments/assets/7f8b841f-7504-40a2-b8eb-1e834be43bcf
 
-### 1. Return Buddy demo
-▶️ [Watch the Return Buddy demo](return_buddy_demo_small.mp4)
-
-### 2. Explainer: how the project works
-▶️ [Watch the explainer video](explaination_small.mp4)
-
 ## How it works
 
 ```
